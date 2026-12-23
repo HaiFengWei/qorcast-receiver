@@ -24,6 +24,17 @@
       height: 100%;
     }
 
+    #webrtc-video {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000000;
+      z-index: 5;
+      display: none;
+    }
+
     #qorcast-status {
       position: fixed;
       inset: 0;
@@ -60,6 +71,7 @@
     <div class="hint" id="hint">Ready for screen mirroring &amp; media casting…</div>
   </div>
 
+  <video id="webrtc-video" autoplay playsinline muted></video>
   <cast-media-player></cast-media-player>
 
   <script>
@@ -69,6 +81,12 @@
       const playerManager = context.getPlayerManager();
       const statusEl = document.getElementById("qorcast-status");
       const hintEl = document.getElementById("hint");
+      const rtcVideo = document.getElementById("webrtc-video");
+
+      let pc = null;
+      let activeSenderId = null;
+      let remoteSet = false;
+      let pendingCandidates = [];
 
       function hideStatus() {
         statusEl.classList.add("hidden");
@@ -79,19 +97,126 @@
         statusEl.classList.remove("hidden");
       }
 
-      playerManager.addEventListener(
-        cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
-        hideStatus
-      );
+      function sendSignal(payload) {
+        if (!activeSenderId) return;
+        try {
+          context.sendCustomMessage(NAMESPACE, activeSenderId, payload);
+        } catch (err) {
+          console.error("QorCast sendCustomMessage failed:", err);
+        }
+      }
+
+      function stopWebRTC(statusText) {
+        if (pc) {
+          try { pc.close(); } catch (_) {}
+          pc = null;
+        }
+        remoteSet = false;
+        pendingCandidates = [];
+        rtcVideo.srcObject = null;
+        rtcVideo.style.display = "none";
+        if (statusText) showStatus(statusText);
+      }
+
+      function handleOffer(data) {
+        stopWebRTC();
+        showStatus("Connecting live stream…");
+
+        try { playerManager.stop(); } catch (_) {}
+
+        const Peer = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+        if (!Peer) {
+          showStatus("WebRTC is not supported on this TV.");
+          sendSignal({ type: "receiver", event: "unsupported" });
+          return;
+        }
+
+        pc = new Peer({
+          iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+        });
+
+        pc.ontrack = function (event) {
+          if (event.streams && event.streams[0]) {
+            rtcVideo.srcObject = event.streams[0];
+          } else {
+            const stream = new MediaStream();
+            stream.addTrack(event.track);
+            rtcVideo.srcObject = stream;
+          }
+          rtcVideo.style.display = "block";
+          rtcVideo.muted = !data.cameraSound;
+          const playPromise = rtcVideo.play();
+          if (playPromise && playPromise.catch) {
+            playPromise.catch(function () {
+              rtcVideo.muted = true;
+              rtcVideo.play().catch(function () {});
+            });
+          }
+          hideStatus();
+          sendSignal({ type: "receiver", event: "playing" });
+        };
+
+        pc.onicecandidate = function (event) {
+          if (!event.candidate) return;
+          sendSignal({
+            type: "candidate",
+            candidate: event.candidate.candidate,
+            sdpMid: event.candidate.sdpMid || "0",
+            sdpMLineIndex: event.candidate.sdpMLineIndex || 0
+          });
+        };
+
+        pc.oniceconnectionstatechange = function () {
+          if (!pc) return;
+          const state = pc.iceConnectionState;
+          if (state === "failed") {
+            sendSignal({ type: "receiver", event: "ice", reason: "failed" });
+            stopWebRTC("Connection lost. Waiting for reconnect…");
+          }
+        };
+
+        pc.setRemoteDescription(new RTCSessionDescription({ type: "offer", sdp: data.sdp }))
+          .then(function () {
+            remoteSet = true;
+            const queued = pendingCandidates;
+            pendingCandidates = [];
+            queued.forEach(function (c) {
+              pc.addIceCandidate(new RTCIceCandidate(c)).catch(function () {});
+            });
+            return pc.createAnswer();
+          })
+          .then(function (answer) {
+            return pc.setLocalDescription(answer).then(function () {
+              sendSignal({ type: "answer", sdp: answer.sdp });
+            });
+          })
+          .catch(function (err) {
+            console.error("QorCast WebRTC offer error:", err);
+            sendSignal({ type: "receiver", event: "answer", reason: err && err.name });
+            stopWebRTC("Unable to start live stream.");
+          });
+      }
 
       playerManager.addEventListener(
-        cast.framework.events.EventType.PLAYING,
-        hideStatus
+        [
+          cast.framework.events.EventType.PLAYER_LOADING,
+          cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
+          cast.framework.events.EventType.BUFFERING,
+          cast.framework.events.EventType.PLAYING
+        ],
+        function () {
+          stopWebRTC();
+          hideStatus();
+        }
       );
 
       playerManager.addEventListener(
         cast.framework.events.EventType.MEDIA_FINISHED,
         function () {
+          if (pc) return;
+          const media = playerManager.getMediaInformation();
+          const type = media && media.contentType ? media.contentType : "";
+          if (type.indexOf("image/") === 0) return;
           showStatus("Playback finished. Waiting for next cast…");
         }
       );
@@ -99,14 +224,35 @@
       playerManager.addEventListener(
         cast.framework.events.EventType.ERROR,
         function (event) {
+          if (pc) return;
           showStatus("Unable to play media. Please check Wi-Fi and try again.");
           console.error("QorCast receiver error:", event);
         }
       );
 
       context.addCustomMessageListener(NAMESPACE, function (event) {
+        if (event && event.senderId) activeSenderId = event.senderId;
         const data = event && event.data;
-        if (data && data.type === "status" && data.text) {
+        if (!data || !data.type) return;
+
+        if (data.type === "live_ready") {
+          sendSignal({ type: "ready" });
+        } else if (data.type === "offer" && data.sdp) {
+          handleOffer(data);
+        } else if (data.type === "candidate" && data.candidate) {
+          const ice = {
+            candidate: data.candidate,
+            sdpMid: data.sdpMid || "0",
+            sdpMLineIndex: typeof data.sdpMLineIndex === "number" ? data.sdpMLineIndex : 0
+          };
+          if (pc && remoteSet) {
+            pc.addIceCandidate(new RTCIceCandidate(ice)).catch(function () {});
+          } else {
+            pendingCandidates.push(ice);
+          }
+        } else if (data.type === "live_stop") {
+          stopWebRTC("Ready for screen mirroring &amp; media casting…");
+        } else if (data.type === "status" && data.text) {
           showStatus(data.text);
         }
       });
