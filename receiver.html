@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>QorCast Receiver</title>
+  <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000000;
+      color: #ffffff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      overflow: hidden;
+    }
+
+    cast-media-player {
+      --background-color: #000000;
+      --splash-image: none;
+      width: 100%;
+      height: 100%;
+    }
+
+    #qorcast-status {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      z-index: 10;
+      background: radial-gradient(circle at center, #14161a 0%, #000000 70%);
+      transition: opacity 0.25s ease;
+    }
+
+    #qorcast-status.hidden {
+      opacity: 0;
+    }
+
+    .brand {
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 10px;
+    }
+
+    .hint {
+      font-size: 16px;
+      color: #a1a1a6;
+    }
+  </style>
+</head>
+<body>
+  <div id="qorcast-status">
+    <div class="brand">QorCast</div>
+    <div class="hint" id="hint">Ready for screen mirroring &amp; media casting…</div>
+  </div>
+
+  <cast-media-player></cast-media-player>
+
+  <script>
+    (function () {
+      const NAMESPACE = "urn:x-cast:com.qorvox.qorcast";
+      const context = cast.framework.CastReceiverContext.getInstance();
+      const playerManager = context.getPlayerManager();
+      const statusEl = document.getElementById("qorcast-status");
+      const hintEl = document.getElementById("hint");
+
+      function hideStatus() {
+        statusEl.classList.add("hidden");
+      }
+
+      function showStatus(text) {
+        if (text) hintEl.textContent = text;
+        statusEl.classList.remove("hidden");
+      }
+
+      playerManager.addEventListener(
+        cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
+        hideStatus
+      );
+
+      playerManager.addEventListener(
+        cast.framework.events.EventType.PLAYING,
+        hideStatus
+      );
+
+      playerManager.addEventListener(
+        cast.framework.events.EventType.MEDIA_FINISHED,
+        function () {
+          showStatus("Playback finished. Waiting for next cast…");
+        }
+      );
+
+      playerManager.addEventListener(
+        cast.framework.events.EventType.ERROR,
+        function (event) {
+          showStatus("Unable to play media. Please check Wi-Fi and try again.");
+          console.error("QorCast receiver error:", event);
+        }
+      );
+
+      context.addCustomMessageListener(NAMESPACE, function (event) {
+        const data = event && event.data;
+        if (data && data.type === "status" && data.text) {
+          showStatus(data.text);
+        }
+      });
+
+      const options = new cast.framework.CastReceiverOptions();
+      options.disableIdleTimeout = false;
+      options.maxInactivity = 3600;
+      context.start(options);
+    })();
+  </script>
+</body>
+</html>
